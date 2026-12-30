@@ -22,16 +22,13 @@ WORKDIR /app
 # uv.lock changes. --locked fails the build if uv.lock is out of date instead of
 # silently resolving newer versions.
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project
 
 # Then install the project itself (non-editable, so the runtime stage doesn't
 # need the source tree).
 COPY README.md LICENSE ./
 COPY src/ ./src/
-RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable
-
+RUN uv sync --locked --no-dev --no-editable
 
 FROM ${PYTHON_IMAGE}
 

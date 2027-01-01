@@ -33,16 +33,13 @@ def test_flow(tmp_path, method):
             URL + "/.well-known/oauth-protected-resource/mcp"
             in unauthorized.headers["www-authenticate"]
         )
+        discovery = c.get("/.well-known/oauth-authorization-server").json()
+        assert discovery["code_challenge_methods_supported"] == ["S256"]
+        assert discovery["registration_endpoint"] == URL + "/register"
         for suffix in ["", "/mcp"]:
-            assert (
-                c.get("/.well-known/oauth-protected-resource" + suffix).json()[
-                    "resource"
-                ]
-                == URL + "/mcp"
-            )
-        assert c.get("/.well-known/oauth-authorization-server").json()[
-            "code_challenge_methods_supported"
-        ] == ["S256"]
+            metadata = c.get("/.well-known/oauth-protected-resource" + suffix).json()
+            assert metadata["resource"] == URL + "/mcp"
+            assert metadata["authorization_servers"] == [discovery["issuer"]]
         assert (
             c.post(
                 "/register", json={"redirect_uris": [CALLBACK + ".evil"]}
@@ -53,6 +50,12 @@ def test_flow(tmp_path, method):
             "/register",
             json={"redirect_uris": [CALLBACK], "token_endpoint_auth_method": method},
         ).json()
+        if method == "none":
+            assert "client_secret_expires_at" not in registration
+        else:
+            assert registration["client_secret_expires_at"] == (
+                registration["client_id_issued_at"] + 365 * 86400
+            )
         cid = registration["client_id"]
         options = {"client_id": cid}
         headers = {}
@@ -186,3 +189,17 @@ def test_registration_limit(tmp_path):
         for index in range(31):
             response = client.post("/register", json={"redirect_uris": [CALLBACK]})
             assert response.status_code == (201 if index < 30 else 429)
+
+
+def test_registration_logs_field_without_values(tmp_path, caplog):
+    with server(tmp_path / "store.db") as client:
+        for field, value in [
+            ("redirect_uris", ["https://example.org/private-value"]),
+            ("grant_types", ["private-value"]),
+            ("scope", "private-value"),
+        ]:
+            caplog.clear()
+            data = {"redirect_uris": [CALLBACK], field: value}
+            assert client.post("/register", json=data).status_code == 400
+            assert field in caplog.text
+            assert "private-value" not in caplog.text

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -17,6 +18,8 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+logger = logging.getLogger(__name__)
+CLIENT_TTL = 365 * 86400
 SCOPE = "garmin"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 COOKIE = "__Host-garmin"
@@ -70,6 +73,14 @@ class OAuth:
             )
         self.origin = origin
         self.resource = origin + "/mcp"
+        # FastMCP serializes a root issuer with a trailing slash. Discovery
+        # must use that exact identifier, while browser Origin has no slash.
+        self.settings = AuthSettings(
+            issuer_url=self.origin,
+            resource_server_url=self.resource,
+            validate_token_resource=True,
+            required_scopes=[SCOPE],
+        )
         self.secret = secret.encode()
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -97,11 +108,13 @@ class OAuth:
             self.secret, (self.origin + "\0" + value).encode(), "sha256"
         ).hex()
 
-    def issue(self, db, kind, data, ttl):
+    def issue(self, db, kind, data, ttl, *, issued_at=None):
+        if issued_at is None:
+            issued_at = int(time.time())
         token = secrets.token_urlsafe(32)
         db.execute(
             "INSERT INTO grants VALUES(?,?,?,?)",
-            (kind, self.key(token), int(time.time()) + ttl, json.dumps(data)),
+            (kind, self.key(token), issued_at + ttl, json.dumps(data)),
         )
         return token
 
@@ -139,15 +152,7 @@ class OAuth:
                 )
 
     def options(self):
-        return dict(
-            auth=AuthSettings(
-                issuer_url=self.origin,
-                resource_server_url=self.resource,
-                validate_token_resource=True,
-                required_scopes=[SCOPE],
-            ),
-            token_verifier=self,
-        )
+        return dict(auth=self.settings, token_verifier=self)
 
     def install(self, app):
         for path, method, handler in [
@@ -164,7 +169,7 @@ class OAuth:
         return JSONResponse(
             dict(
                 resource=self.resource,
-                authorization_servers=[self.origin],
+                authorization_servers=[str(self.settings.issuer_url)],
                 scopes_supported=[SCOPE],
                 bearer_methods_supported=["header"],
             )
@@ -173,7 +178,7 @@ class OAuth:
     async def discovery(self, request):
         return JSONResponse(
             dict(
-                issuer=self.origin,
+                issuer=str(self.settings.issuer_url),
                 authorization_endpoint=self.origin + "/authorize",
                 registration_endpoint=self.origin + "/register",
                 token_endpoint=self.origin + "/token",
@@ -192,6 +197,7 @@ class OAuth:
     async def register(self, request):
         data = await payload(request, "application/json")
         if data.get("redirect_uris") != [CALLBACK]:
+            logger.warning("OAuth registration rejected: redirect_uris")
             return error("invalid_redirect_uri")
         method = data.get("token_endpoint_auth_method", "client_secret_basic")
         if data.get("response_types", ["code"]) != ["code"] or data.get(
@@ -201,11 +207,13 @@ class OAuth:
             ["authorization_code", "refresh_token"],
             ["refresh_token", "authorization_code"],
         ):
+            logger.warning("OAuth registration rejected: response_types or grant_types")
             return error("invalid_client_metadata")
         if (
             method not in ("none", "client_secret_post", "client_secret_basic")
             or data.get("scope", SCOPE) != SCOPE
         ):
+            logger.warning("OAuth registration rejected: token_endpoint_auth_method or scope")
             return error("invalid_client_metadata")
         client = {"method": method}
         result = dict(
@@ -221,7 +229,13 @@ class OAuth:
         with self.transaction() as db:
             if self.limit(db, "registration", 30, 3600):
                 return error("temporarily_unavailable", 429)
-            result["client_id"] = self.issue(db, "client", client, 365 * 86400)
+            issued_at = int(time.time())
+            result["client_id"] = self.issue(
+                db, "client", client, CLIENT_TTL, issued_at=issued_at
+            )
+            result["client_id_issued_at"] = issued_at
+            if method != "none":
+                result["client_secret_expires_at"] = issued_at + CLIENT_TTL
         return JSONResponse(result, 201, headers=HEADERS)
 
     async def authorize(self, request):

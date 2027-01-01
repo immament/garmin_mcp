@@ -26,7 +26,7 @@ For Docker use the same environment variables, mount a named volume at /data and
 3. Choose OAuth. Leave optional client credentials empty for dynamic registration. Create and connect the app. Availability and labels depend on your account.
 4. Verify the browser is on your own HTTPS domain. Enter GARMIN_MCP_HTTP_TOKEN only on the server login page, then allow access. Never paste the secret in a chat. Select the app in a chat and try a read-only request.
 
-Registration accepts only the exact ChatGPT callback https://chatgpt.com/connector_platform_oauth_redirect. If registration returns invalid_redirect_uri, verify the current callback against [OpenAI authentication guidance](https://developers.openai.com/apps-sdk/build/auth/) before changing the allowlist. Do not enable wildcard redirects.
+Registration accepts one ChatGPT callback per client, either `https://chatgpt.com/connector_platform_oauth_redirect` or `https://chatgpt.com/connector/oauth/{callback_id}`. The identifier must be 1–128 ASCII letters, digits, underscores or hyphens. Authorization and code exchange require the exact registered URL. Authorization responses include the issuer in `iss` (RFC 9207). If registration returns invalid_redirect_uri, verify the current callback against [OpenAI authentication guidance](https://developers.openai.com/apps-sdk/build/auth/) before changing the allowlist. Do not enable wildcard redirects.
 
 ## Operations
 

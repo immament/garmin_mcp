@@ -24,7 +24,11 @@ def server(path):
 @pytest.mark.parametrize(
     "method", ["none", "client_secret_post", "client_secret_basic"]
 )
-def test_flow(tmp_path, method):
+@pytest.mark.parametrize(
+    "callback", [CALLBACK, "https://chatgpt.com/connector/oauth/ab_C-d42"]
+)
+def test_flow(tmp_path, method, callback):
+    other = "https://chatgpt.com/connector/oauth/another-id"
     path = tmp_path / "oauth.db"
     with server(path) as c:
         unauthorized = c.post("/mcp", headers={"Authorization": "Bearer " + SECRET})
@@ -48,8 +52,12 @@ def test_flow(tmp_path, method):
         )
         registration = c.post(
             "/register",
-            json={"redirect_uris": [CALLBACK], "token_endpoint_auth_method": method},
+            json={"redirect_uris": [callback], "token_endpoint_auth_method": method},
         ).json()
+        assert registration.get("redirect_uris") == [callback], registration.get(
+            "error"
+        )
+        assert discovery["authorization_response_iss_parameter_supported"] is True
         if method == "none":
             assert "client_secret_expires_at" not in registration
         else:
@@ -72,7 +80,7 @@ def test_flow(tmp_path, method):
             response_type="code",
             client_id=cid,
             state="a+b",
-            redirect_uri=CALLBACK,
+            redirect_uri=callback,
             code_challenge_method="S256",
             code_challenge=base64.urlsafe_b64encode(
                 hashlib.sha256(VERIFIER.encode()).digest()
@@ -82,7 +90,8 @@ def test_flow(tmp_path, method):
             resource=URL + "/mcp",
         )
         for bad in [
-            dict(redirect_uri=CALLBACK + "/"),
+            dict(redirect_uri=other),
+            dict(redirect_uri=callback + "/"),
             dict(resource=URL),
             dict(code_challenge_method="plain"),
             dict(scope="admin"),
@@ -100,13 +109,14 @@ def test_flow(tmp_path, method):
         assert submit(login | dict(csrf="wrong")).status_code == 403
         result = submit(login)
         assert result.status_code == 303
-        assert result.headers["location"].startswith(CALLBACK + "?")
+        assert result.headers["location"].startswith(callback + "?")
         query = parse_qs(urlsplit(result.headers["location"]).query)
+        assert query["iss"] == [discovery["issuer"]]
         assert query["state"] == ["a+b"]
         exchange = options | dict(
             grant_type="authorization_code",
             code=query["code"][0],
-            redirect_uri=CALLBACK,
+            redirect_uri=callback,
             code_verifier=VERIFIER,
         )
 
@@ -114,6 +124,7 @@ def test_flow(tmp_path, method):
             return c.post("/token", data=data, headers=headers)
 
         assert token(exchange | dict(code_verifier="Y" * 50)).status_code == 400
+        assert token(exchange | dict(redirect_uri=other)).status_code == 400
         assert token(exchange | dict(resource=URL)).status_code == 400
         tokens = token(exchange).json()
         assert token(exchange).status_code == 400
@@ -203,3 +214,21 @@ def test_registration_logs_field_without_values(tmp_path, caplog):
             assert client.post("/register", json=data).status_code == 400
             assert field in caplog.text
             assert "private-value" not in caplog.text
+
+
+def test_reject_unsafe_callbacks(tmp_path):
+    base = "https://chatgpt.com/connector/oauth/"
+    with server(tmp_path / "store.db") as client:
+        for redirects in [
+            [base + part]
+            for part in ("", "..", "abc/def", "abc?x=1", "abc#frag", "a%2Fb", "a" * 129)
+        ] + [
+            ["https://chatgpt.com.example.org/connector/oauth/id"],
+            ["https://chatgpt.com@example.org/connector/oauth/id"],
+            ["http://chatgpt.com/connector/oauth/id"],
+            [CALLBACK, base + "id"],
+            [None],
+        ]:
+            result = client.post("/register", json={"redirect_uris": redirects})
+            assert result.status_code == 400
+            assert result.json()["error"] == "invalid_redirect_uri"

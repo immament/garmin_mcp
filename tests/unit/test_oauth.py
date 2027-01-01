@@ -98,6 +98,7 @@ def test_flow(tmp_path, method, callback):
         ]:
             assert c.get("/authorize", params=params | bad).status_code == 400
         page = c.get("/authorize", params=params)
+        assert page.headers["referrer-policy"] == "strict-origin"
         csrf = re.search('name="csrf" value="([^"]+)"', page.text)[1]
         login = dict(secret=SECRET, csrf=csrf)
 
@@ -105,10 +106,14 @@ def test_flow(tmp_path, method, callback):
             return c.post("/login", data=data, headers={"Origin": URL})
 
         assert c.post("/login", data=login).status_code == 403
+        for origin in ("null", "https://other.example"):
+            rejected = c.post("/login", data=login, headers={"Origin": origin})
+            assert rejected.status_code == 403
         assert submit(login | dict(secret="incorrect")).status_code == 403
         assert submit(login | dict(csrf="wrong")).status_code == 403
         result = submit(login)
         assert result.status_code == 303
+        assert result.headers["referrer-policy"] == "no-referrer"
         assert result.headers["location"].startswith(callback + "?")
         query = parse_qs(urlsplit(result.headers["location"]).query)
         assert query["iss"] == [discovery["issuer"]]

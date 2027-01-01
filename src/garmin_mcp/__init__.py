@@ -814,11 +814,16 @@ def main():
 
     # Create the MCP app, wrapped so the env-var filter can drop tools.
     # host/port only matter for the HTTP transports; stdio ignores them.
+    from garmin_mcp import http_auth, oauth
+
+    http_token = http_auth.resolve_http_token()
+    authorization = oauth.configure(transport, http_token)
     fastmcp = FastMCP(
         "Garmin Connect v1.0",
         host=http_host,
         port=http_port,
         stateless_http=stateless_http,
+        **(authorization.options() if authorization else {}),
     )
     app = _ToolFilter(fastmcp, enabled_tools, disabled_tools, profile_tools)
     if profile_tools is not None:
@@ -893,10 +898,9 @@ def main():
 
         # Optional shared secret (#339). Without it the endpoint is open, which
         # is fine on loopback and dangerous anywhere else.
-        from garmin_mcp import http_auth
-
-        http_token = http_auth.resolve_http_token()
-        if http_token:
+        if authorization:
+            authorization.install(fastmcp)
+        elif http_token:
             http_auth.install_http_bearer_auth(fastmcp, http_token)
             print(
                 "HTTP requests must send 'Authorization: Bearer <GARMIN_MCP_HTTP_TOKEN>'; "

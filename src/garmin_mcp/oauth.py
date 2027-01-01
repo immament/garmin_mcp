@@ -295,7 +295,9 @@ class OAuth:
         <form action="/login" method="post"><input type="hidden" name="csrf" value="{csrf}">
         <label>Server secret (not your Garmin password) <input required type="password" name="secret"></label>
         <button>Allow access</button></form>""",
-            headers=HEADERS,
+            # no-referrer makes browsers send Origin: null on a form POST.
+            # Send only the origin, never the authorization URL or query.
+            headers={**HEADERS, "Referrer-Policy": "strict-origin"},
         )
         page.set_cookie(
             COOKIE, ticket, max_age=300, secure=True, httponly=True, samesite="lax"

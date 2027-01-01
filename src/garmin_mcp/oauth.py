@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 CLIENT_TTL = 365 * 86400
 SCOPE = "garmin"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
+CONNECTOR_CALLBACK = re.compile(
+    r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{1,128}"
+)
 COOKIE = "__Host-garmin"
 HEADERS = {
     "Cache-Control": "no-store",
@@ -182,6 +185,7 @@ class OAuth:
                 authorization_endpoint=self.origin + "/authorize",
                 registration_endpoint=self.origin + "/register",
                 token_endpoint=self.origin + "/token",
+                authorization_response_iss_parameter_supported=True,
                 response_types_supported=["code"],
                 grant_types_supported=["authorization_code", "refresh_token"],
                 code_challenge_methods_supported=["S256"],
@@ -196,7 +200,16 @@ class OAuth:
 
     async def register(self, request):
         data = await payload(request, "application/json")
-        if data.get("redirect_uris") != [CALLBACK]:
+        redirects = data.get("redirect_uris")
+        if (
+            not isinstance(redirects, list)
+            or len(redirects) != 1
+            or not isinstance(redirects[0], str)
+            or (
+                redirects[0] != CALLBACK
+                and not CONNECTOR_CALLBACK.fullmatch(redirects[0])
+            )
+        ):
             logger.warning("OAuth registration rejected: redirect_uris")
             return error("invalid_redirect_uri")
         method = data.get("token_endpoint_auth_method", "client_secret_basic")
@@ -213,11 +226,13 @@ class OAuth:
             method not in ("none", "client_secret_post", "client_secret_basic")
             or data.get("scope", SCOPE) != SCOPE
         ):
-            logger.warning("OAuth registration rejected: token_endpoint_auth_method or scope")
+            logger.warning(
+                "OAuth registration rejected: token_endpoint_auth_method or scope"
+            )
             return error("invalid_client_metadata")
-        client = {"method": method}
+        client = {"method": method, "redirect_uri": redirects[0]}
         result = dict(
-            redirect_uris=[CALLBACK],
+            redirect_uris=redirects,
             token_endpoint_auth_method=method,
             scope=SCOPE,
             grant_types=["authorization_code", "refresh_token"],
@@ -243,7 +258,6 @@ class OAuth:
         if (
             len(q.multi_items()) != len(q)
             or q.get("response_type") != "code"
-            or q.get("redirect_uri") != CALLBACK
             or q.get("resource", self.resource) != self.resource
             or q.get("scope", SCOPE) != SCOPE
             or q.get("code_challenge_method") != "S256"
@@ -252,8 +266,13 @@ class OAuth:
         ):
             return error()
         with self.transaction() as db:
-            if not self.lookup(db, "client", q.get("client_id", "")):
+            client = self.lookup(db, "client", q.get("client_id", ""))
+            if not client:
                 return error("invalid_client")
+            # Registrations made before per-connector callbacks used only CALLBACK.
+            redirect_uri = client.get("redirect_uri", CALLBACK)
+            if q.get("redirect_uri") != redirect_uri:
+                return error()
             if self.limit(db, "authorization", 100, 300):
                 return error("temporarily_unavailable", 429)
             csrf = secrets.token_urlsafe(32)
@@ -262,6 +281,7 @@ class OAuth:
                 "pending",
                 dict(
                     client_id=q["client_id"],
+                    redirect_uri=redirect_uri,
                     challenge=q["code_challenge"],
                     state=q.get("state"),
                     csrf=csrf,
@@ -299,11 +319,16 @@ class OAuth:
                 return error("access_denied", 403)
             db.execute("DELETE FROM grants WHERE hash=?", (self.key(ticket),))
             state = grant.pop("state")
-            params = {"code": self.issue(db, "code", grant, 90)}
+            params = {
+                "code": self.issue(db, "code", grant, 90),
+                "iss": str(self.settings.issuer_url),
+            }
             if state is not None:
                 params["state"] = state
         response = RedirectResponse(
-            CALLBACK + "?" + urlencode(params), 303, headers=HEADERS
+            grant.get("redirect_uri", CALLBACK) + "?" + urlencode(params),
+            303,
+            headers=HEADERS,
         )
         response.delete_cookie(COOKIE, secure=True, httponly=True)
         return response
@@ -360,7 +385,8 @@ class OAuth:
                 return error("invalid_grant")
             if kind == "code":
                 verifier = data.get("code_verifier", "")
-                if data.get("redirect_uri") != CALLBACK or not re.fullmatch(
+                redirect_uri = grant.get("redirect_uri", CALLBACK)
+                if data.get("redirect_uri") != redirect_uri or not re.fullmatch(
                     r"[a-zA-Z0-9._~-]{43,128}", verifier
                 ):
                     return error("invalid_grant")
